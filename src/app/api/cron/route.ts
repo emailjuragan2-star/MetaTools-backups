@@ -145,6 +145,7 @@ const DEFAULT_BARBAR_RULES = [
   { purchase_count: 13, min_spent: 300000, step_index: 24 },// Step 24: 7,949,668
   { purchase_count: 14, min_spent: 500000, step_index: 26 } // Step 26: 11,447,522 (Max)
 ];
+
 // Log cronjob run
 async function logCronRun(type: string, status: string, message: string, details?: any) {
   try {
@@ -233,18 +234,15 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    // Query parameters for batch processing
     const querySyncType = request.nextUrl.searchParams.get('syncType');
     const queryBatchSize = request.nextUrl.searchParams.get('batchSize');
     const queryTimeout = request.nextUrl.searchParams.get('timeout');
     const queryForce = request.nextUrl.searchParams.get('force');
     const queryNightlyOnly = request.nextUrl.searchParams.get('nightlyOnly');
-    
-    // NEW: Batch processing parameters for multiple cron jobs
-    const queryBatchNumber = request.nextUrl.searchParams.get('batchNumber'); // 1, 2, 3, etc.
-    const queryTotalBatches = request.nextUrl.searchParams.get('totalBatches'); // Total number of batches
-    const querySchedulerBatch = request.nextUrl.searchParams.get('schedulerBatch'); // For scheduler batch
-    const queryTotalSchedulerBatches = request.nextUrl.searchParams.get('totalSchedulerBatches'); // Total scheduler batches
+    const queryBatchNumber = request.nextUrl.searchParams.get('batchNumber');
+    const queryTotalBatches = request.nextUrl.searchParams.get('totalBatches');
+    const querySchedulerBatch = request.nextUrl.searchParams.get('schedulerBatch');
+    const queryTotalSchedulerBatches = request.nextUrl.searchParams.get('totalSchedulerBatches');
     
     const body = await request.json().catch(() => ({}));
     const { 
@@ -263,19 +261,13 @@ export async function POST(request: NextRequest) {
     
     console.log(`[Cron] Starting ${syncType} - batch: ${batchNumber}/${totalBatches}, schedulerBatch: ${schedulerBatch}/${totalSchedulerBatches}`);
     console.log(`[Cron] Jakarta time: ${getJakartaNow()}, Hour: ${getJakartaHour()}`);
-    
-    // Nightly reset is now handled by scheduler, not automatic time window
-    // Use syncType='nightly_reset' for manual trigger or create a scheduler with scheduler_type='nightly_reset'
 
     if (syncType === 'automation') {
       const result = await runAutomationCheck(batchSize, maxProcessingTime, force, batchNumber, totalBatches);
       const duration = Date.now() - startTime;
       
       await logCronRun('automation', 'completed', `Processed ${result.processed} automations`, {
-        ...result,
-        batchNumber,
-        totalBatches,
-        duration: `${duration}ms`
+        ...result, batchNumber, totalBatches, duration: `${duration}ms`
       });
       
       return NextResponse.json({ 
@@ -292,8 +284,7 @@ export async function POST(request: NextRequest) {
       const duration = Date.now() - startTime;
       
       await logCronRun('campaigns', 'completed', `Synced campaigns`, {
-        ...result,
-        duration: `${duration}ms`
+        ...result, duration: `${duration}ms`
       });
       
       return NextResponse.json({ 
@@ -304,17 +295,22 @@ export async function POST(request: NextRequest) {
       }, { status: 200 });
     }
 
+    // ✅ FIX: nightly_reset sekarang cek window waktu dulu
     if (syncType === 'nightly_reset') {
-      // Force run nightly reset regardless of time window
-      console.log(`[Cron] 🌙 Force running nightly reset (outside normal window)`);
+      if (!isNightlyResetWindow()) {
+        return NextResponse.json({
+          success: true,
+          skipped: true,
+          reason: 'Not in nightly reset window (23:00-03:00 WIB)',
+          jakartaHour: getJakartaHour()
+        }, { status: 200 });
+      }
+      console.log(`[Cron] 🌙 Running nightly reset (inside window)`);
       const result = await runNightlyReset(batchSize, maxProcessingTime, batchNumber, totalBatches);
       const duration = Date.now() - startTime;
       
       await logCronRun('nightly_reset', 'completed', `Nightly reset processed ${result.processed} automations`, {
-        ...result,
-        batchNumber,
-        totalBatches,
-        duration: `${duration}ms`
+        ...result, batchNumber, totalBatches, duration: `${duration}ms`
       });
       
       return NextResponse.json({ 
@@ -331,10 +327,7 @@ export async function POST(request: NextRequest) {
       const duration = Date.now() - startTime;
       
       await logCronRun('scheduler', 'completed', `Scheduler execution completed`, {
-        ...result,
-        schedulerBatch,
-        totalSchedulerBatches,
-        duration: `${duration}ms`
+        ...result, schedulerBatch, totalSchedulerBatches, duration: `${duration}ms`
       });
       
       return NextResponse.json({ 
@@ -388,7 +381,6 @@ async function runNightlyReset(
   console.log(`[Nightly] 🌙 Starting nightly budget reset (batch ${batchNumber}/${totalBatches})...`);
   const startTime = Date.now();
   
-  // Calculate offset for batch processing
   const offset = batchNumber > 0 ? (batchNumber - 1) * batchSize : 0;
   
   let query = supabaseAdmin
@@ -405,7 +397,6 @@ async function runNightlyReset(
     .eq('automation_mode', 'automation')
     .order('last_nightly_decrease', { ascending: true, nullsFirst: true });
   
-  // Apply batch offset if using multiple batches
   if (batchNumber > 0) {
     query = query.range(offset, offset + batchSize - 1);
   } else {
@@ -483,7 +474,6 @@ async function runNightlyReset(
       
       const fbApi = new FacebookApiService(creds.access_token, creds.app_id, creds.app_secret);
       
-      // ==================== REALTIME: Fetch current budget from Facebook ====================
       let realTimeBudget = automation.current_budget;
       try {
         const campaignData = await fbApi.getCampaign(automation.fb_campaign_id);
@@ -491,7 +481,6 @@ async function runNightlyReset(
           realTimeBudget = parseFloat(campaignData.daily_budget);
           console.log(`[Nightly] 📊 Realtime budget from FB: ${realTimeBudget} (DB: ${automation.current_budget})`);
           
-          // Update database if different
           if (realTimeBudget !== automation.current_budget) {
             await supabaseAdmin
               .from('budget_automations')
@@ -510,7 +499,6 @@ async function runNightlyReset(
       const startingBudget = automation.starting_budget || BUDGET_STEPS[0];
       const startingStepIndex = getStepIndex(startingBudget);
       
-      // Use realtime budget
       let currentBudget = realTimeBudget;
       let currentStep = getStepIndex(currentBudget);
       let totalStepsDecreased = 0;
@@ -630,7 +618,6 @@ async function runAutomationCheck(
   console.log(`[Automation] Starting check (force: ${force}, batch ${batchNumber}/${totalBatches})...`);
   const startTime = Date.now();
   
-  // Fetch rules from database or use defaults
   let { data: standardRules } = await supabaseAdmin
     .from('standard_scaling_rules')
     .select('*')
@@ -650,7 +637,6 @@ async function runAutomationCheck(
     console.log('[Automation] Using default barbar rules');
   }
   
-  // Calculate offset for batch processing
   const offset = batchNumber > 0 ? (batchNumber - 1) * batchSize : 0;
   
   let query = supabaseAdmin
@@ -673,7 +659,6 @@ async function runAutomationCheck(
     query = query.or(`last_check_at.is.null,last_check_at.lt.${checkIntervalAgo}`);
   }
   
-  // Apply batch offset if using multiple batches
   if (batchNumber > 0) {
     query = query.range(offset, offset + batchSize - 1);
   } else {
@@ -743,7 +728,6 @@ async function runAutomationCheck(
       
       const fbApi = new FacebookApiService(creds.access_token, creds.app_id, creds.app_secret);
       
-      // ==================== REALTIME: Fetch campaign data from Facebook ====================
       console.log(`[Automation] 📊 Fetching REALTIME data from FB for ${automation.fb_campaign_id}...`);
       
       let fbCampaignData: any = null;
@@ -751,7 +735,6 @@ async function runAutomationCheck(
       let fbCampaignStatus = 'unknown';
       
       try {
-        // Get campaign details (status + budget)
         fbCampaignData = await fbApi.getCampaign(automation.fb_campaign_id);
         
         if (fbCampaignData) {
@@ -761,7 +744,6 @@ async function runAutomationCheck(
             realTimeBudget = parseFloat(fbCampaignData.daily_budget);
             console.log(`[Automation] 💰 Realtime budget from FB: ${realTimeBudget} (DB: ${automation.current_budget})`);
             
-            // Update database if different
             if (realTimeBudget !== automation.current_budget) {
               await supabaseAdmin
                 .from('budget_automations')
@@ -778,7 +760,6 @@ async function runAutomationCheck(
         console.log(`[Automation] ⚠️ Could not fetch campaign data: ${fbError}`);
       }
       
-      // Get insights for today
       let insights;
       try {
         insights = await fbApi.getCampaignInsights(automation.fb_campaign_id, { start: today, end: today });
@@ -810,12 +791,10 @@ async function runAutomationCheck(
       
       const spent = parseFloat(insights.spend) || 0;
       
-      // Check for purchase actions - Facebook has multiple action types
       let purchaseCount = 0;
       if (insights.actions && Array.isArray(insights.actions)) {
         console.log(`[Automation] All actions:`, JSON.stringify(insights.actions));
         
-        // Try exact matches first, in order of preference
         const exactMatchTypes = [
           'purchase',
           'omni_purchase',
@@ -833,7 +812,6 @@ async function runAutomationCheck(
           }
         }
         
-        // If still no purchase, try partial matches (anything containing 'purchase')
         if (purchaseCount === 0) {
           for (const action of insights.actions) {
             if (action.action_type.toLowerCase().includes('purchase') && parseInt(action.value) > 0) {
@@ -844,20 +822,14 @@ async function runAutomationCheck(
           }
         }
         
-        // Log all actions if still no purchase found
         if (purchaseCount === 0 && insights.actions.length > 0) {
           console.log(`[Automation] No purchase found. Available action types:`, 
             insights.actions.map((a: { action_type: string; value: string }) => `${a.action_type}=${a.value}`).join(', '));
         }
       }
       
-      // CPR: null jika tidak ada purchase
       const cpr = purchaseCount > 0 ? spent / purchaseCount : null;
-      
-      // Get spend_pause_limit
       const spendPauseLimit = automation.spend_pause_limit || 0;
-      
-      // Calculate actual step from REALTIME budget
       const actualCurrentStep = getStepIndex(realTimeBudget);
       
       await supabaseAdmin
@@ -1246,12 +1218,17 @@ async function runSchedulerExecution(
   function isTimeMatch(schedulerTime: string, currentTime: string): boolean {
     const [schedHour, schedMin] = schedulerTime.split(':').map(Number);
     const [currHour, currMin] = currentTime.split(':').map(Number);
-    
     const schedTotalMin = schedHour * 60 + schedMin;
     const currTotalMin = currHour * 60 + currMin;
-    
-    // Match within 2 minute tolerance (for cron reliability)
     return Math.abs(schedTotalMin - currTotalMin) <= 2;
+  }
+
+  // ✅ FIX: Guard double trigger - cek apakah sudah dieksekusi dalam 5 menit terakhir
+  function wasRecentlyExecuted(lastExecutedAt: string | null): boolean {
+    if (!lastExecutedAt) return false;
+    const lastTime = new Date(lastExecutedAt).getTime();
+    const fiveMinutesAgo = Date.now() - 5 * 60 * 1000;
+    return lastTime > fiveMinutesAgo;
   }
   
   const currentTime = getJakartaTimeString();
@@ -1259,7 +1236,6 @@ async function runSchedulerExecution(
   
   console.log(`[Scheduler] Current time: ${currentTime} WIB, Day: ${currentDay}`);
   
-  // Fetch all enabled schedulers
   let query = supabaseAdmin
     .from('campaign_schedulers')
     .select(`
@@ -1273,9 +1249,8 @@ async function runSchedulerExecution(
     `)
     .eq('is_enabled', true);
   
-  // Apply batch offset for multiple cron jobs
   if (schedulerBatch > 0 && totalSchedulerBatches > 1) {
-    const batchSize = Math.ceil(100 / totalSchedulerBatches); // Approximate
+    const batchSize = Math.ceil(100 / totalSchedulerBatches);
     const offset = (schedulerBatch - 1) * batchSize;
     query = query.range(offset, offset + batchSize - 1);
   }
@@ -1294,7 +1269,6 @@ async function runSchedulerExecution(
   const results = {
     onActions: 0,
     offActions: 0,
-    nightlyResets: 0,
     errors: 0,
     skipped: 0,
     details: [] as string[]
@@ -1304,7 +1278,6 @@ async function runSchedulerExecution(
 
   for (const scheduler of schedulers) {
     try {
-      // Check if today is an active day
       if (!scheduler.active_days?.includes(currentDay)) {
         console.log(`[Scheduler] Skipping ${scheduler.name} - not active on ${currentDay}`);
         results.skipped++;
@@ -1333,101 +1306,93 @@ async function runSchedulerExecution(
 
       const fbApi = new FacebookApiService(creds.access_token, creds.app_id, creds.app_secret);
 
-      // ============================================
-      // ON_OFF SCHEDULER (DEFAULT)
-      // ============================================
-
-      // Check ON time
+      // ✅ FIX: ON action dengan guard double trigger
       if (isTimeMatch(scheduler.on_time, currentTime)) {
-        console.log(`[Scheduler] 🔔 ON time matched for ${scheduler.name} (${scheduler.on_time})`);
+        if (wasRecentlyExecuted(scheduler.last_on_at)) {
+          console.log(`[Scheduler] ⏭️ Skipped ON "${scheduler.name}" - already executed within 5 min`);
+          results.details.push(`⏭️ Skipped ON "${scheduler.name}" (already executed within 5 min)`);
+        } else {
+          console.log(`[Scheduler] 🔔 ON time matched for ${scheduler.name} (${scheduler.on_time})`);
 
-        for (const campaignId of scheduler.campaign_ids || []) {
-          try {
-            // Get current status first
-            const campaignData = await fbApi.getCampaign(campaignId);
-            const currentStatus = campaignData?.status?.toLowerCase();
-            
-            if (currentStatus !== 'active') {
-              await fbApi.updateCampaignStatus(campaignId, 'ACTIVE');
-              results.onActions++;
-              console.log(`[Scheduler] ✅ Turned ON campaign ${campaignId}`);
-            } else {
-              console.log(`[Scheduler] ℹ️ Campaign ${campaignId} already active`);
+          for (const campaignId of scheduler.campaign_ids || []) {
+            try {
+              const campaignData = await fbApi.getCampaign(campaignId);
+              const currentStatus = campaignData?.status?.toLowerCase();
+              
+              if (currentStatus !== 'active') {
+                await fbApi.updateCampaignStatus(campaignId, 'ACTIVE');
+                results.onActions++;
+                console.log(`[Scheduler] ✅ Turned ON campaign ${campaignId}`);
+              } else {
+                console.log(`[Scheduler] ℹ️ Campaign ${campaignId} already active`);
+              }
+            } catch (e) {
+              console.error(`[Scheduler] ❌ Failed to turn ON campaign ${campaignId}:`, e);
+              results.errors++;
             }
-          } catch (e) {
-            console.error(`[Scheduler] ❌ Failed to turn ON campaign ${campaignId}:`, e);
-            results.errors++;
           }
+
+          await supabaseAdmin
+            .from('campaign_schedulers')
+            .update({ 
+              last_on_at: new Date().toISOString(),
+              last_action: 'on'
+            })
+            .eq('id', scheduler.id);
+
+          results.details.push(`✅ Turned ON ${scheduler.campaign_ids?.length || 0} campaigns for "${scheduler.name}"`);
         }
-
-        await supabaseAdmin
-          .from('campaign_schedulers')
-          .update({ 
-            last_on_at: new Date().toISOString(),
-            last_action: 'on'
-          })
-          .eq('id', scheduler.id);
-
-        results.details.push(`✅ Turned ON ${scheduler.campaign_ids?.length || 0} campaigns for "${scheduler.name}"`);
       }
 
-      // Check OFF time
+      // ✅ FIX: OFF action dengan guard double trigger
       if (isTimeMatch(scheduler.off_time, currentTime)) {
-        console.log(`[Scheduler] 🔔 OFF time matched for ${scheduler.name} (${scheduler.off_time})`);
+        if (wasRecentlyExecuted(scheduler.last_off_at)) {
+          console.log(`[Scheduler] ⏭️ Skipped OFF "${scheduler.name}" - already executed within 5 min`);
+          results.details.push(`⏭️ Skipped OFF "${scheduler.name}" (already executed within 5 min)`);
+        } else {
+          console.log(`[Scheduler] 🔔 OFF time matched for ${scheduler.name} (${scheduler.off_time})`);
 
-        for (const campaignId of scheduler.campaign_ids || []) {
-          try {
-            // Get current status first
-            const campaignData = await fbApi.getCampaign(campaignId);
-            const currentStatus = campaignData?.status?.toLowerCase();
-            
-            if (currentStatus !== 'paused') {
-              await fbApi.updateCampaignStatus(campaignId, 'PAUSED');
-              results.offActions++;
-              console.log(`[Scheduler] ✅ Turned OFF campaign ${campaignId}`);
-            } else {
-              console.log(`[Scheduler] ℹ️ Campaign ${campaignId} already paused`);
+          for (const campaignId of scheduler.campaign_ids || []) {
+            try {
+              const campaignData = await fbApi.getCampaign(campaignId);
+              const currentStatus = campaignData?.status?.toLowerCase();
+              
+              if (currentStatus !== 'paused') {
+                await fbApi.updateCampaignStatus(campaignId, 'PAUSED');
+                results.offActions++;
+                console.log(`[Scheduler] ✅ Turned OFF campaign ${campaignId}`);
+              } else {
+                console.log(`[Scheduler] ℹ️ Campaign ${campaignId} already paused`);
+              }
+            } catch (e) {
+              console.error(`[Scheduler] ❌ Failed to turn OFF campaign ${campaignId}:`, e);
+              results.errors++;
             }
-          } catch (e) {
-            console.error(`[Scheduler] ❌ Failed to turn OFF campaign ${campaignId}:`, e);
-            results.errors++;
           }
+
+          await supabaseAdmin
+            .from('campaign_schedulers')
+            .update({ 
+              last_off_at: new Date().toISOString(),
+              last_action: 'off'
+            })
+            .eq('id', scheduler.id);
+
+          results.details.push(`✅ Turned OFF ${scheduler.campaign_ids?.length || 0} campaigns for "${scheduler.name}"`);
         }
-
-        await supabaseAdmin
-          .from('campaign_schedulers')
-          .update({ 
-            last_off_at: new Date().toISOString(),
-            last_action: 'off'
-          })
-          .eq('id', scheduler.id);
-
-        results.details.push(`✅ Turned OFF ${scheduler.campaign_ids?.length || 0} campaigns for "${scheduler.name}"`);
       }
+
     } catch (schedulerError) {
       console.error(`[Scheduler] Error processing scheduler ${scheduler.id}:`, schedulerError);
       results.errors++;
     }
   }
 
-  // ============================================
-  // AUTOMATIC NIGHTLY RESET (23:00 - 03:00 WIB)
-  // ============================================
-  // This runs inside the scheduler cron, no separate cron needed
-  if (isNightlyResetWindow()) {
-    console.log(`[Scheduler] 🌙 Nightly reset window active (23:00 - 03:00 Jakarta)`);
-    
-    const nightlyResetResult = await runAutomaticNightlyReset(credentialsCache);
-    results.nightlyResets = nightlyResetResult.processed;
-    results.details.push(...nightlyResetResult.details);
-    
-    if (nightlyResetResult.errors > 0) {
-      results.errors += nightlyResetResult.errors;
-    }
-  }
+  // ✅ FIX: runAutomaticNightlyReset DIHAPUS dari sini
+  // Nightly reset sekarang HANYA jalan via syncType=nightly_reset (cron terpisah)
 
   const duration = Date.now() - startTime;
-  console.log(`[Scheduler] ✅ Completed in ${duration}ms: ON=${results.onActions}, OFF=${results.offActions}, NightlyResets=${results.nightlyResets}, Errors=${results.errors}`);
+  console.log(`[Scheduler] ✅ Completed in ${duration}ms: ON=${results.onActions}, OFF=${results.offActions}, Errors=${results.errors}`);
 
   return {
     currentTime,
@@ -1436,210 +1401,6 @@ async function runSchedulerExecution(
     ...results,
     duration
   };
-}
-
-// Run automatic nightly reset - called from scheduler when in reset window
-async function runAutomaticNightlyReset(credentialsCache: Record<string, any>) {
-  console.log(`[NightlyReset] 🌙 Starting automatic nightly reset...`);
-  const startTime = Date.now();
-  
-  const results = {
-    processed: 0,
-    errors: 0,
-    details: [] as string[]
-  };
-
-  // Get all active automations that need reset
-  const { data: automations, error: fetchError } = await supabaseAdmin
-    .from('budget_automations')
-    .select(`
-      *,
-      ad_accounts (
-        id,
-        fb_account_id,
-        name
-      )
-    `)
-    .eq('status', 'active')
-    .eq('automation_mode', 'automation')
-    .order('last_nightly_decrease', { ascending: true, nullsFirst: true })
-    .limit(50);
-
-  if (fetchError) {
-    console.error('[NightlyReset] Error fetching automations:', fetchError);
-    return { processed: 0, errors: 1, details: ['Error fetching automations'] };
-  }
-
-  if (!automations || automations.length === 0) {
-    console.log('[NightlyReset] No automations found');
-    return { processed: 0, errors: 0, details: ['No automations found'] };
-  }
-
-  // Filter automations that need reset
-  const nowJakarta = getJakartaDate();
-  const decreaseIntervalAgo = new Date(nowJakarta.getTime() - NIGHTLY_DECREASE_INTERVAL * 60 * 1000).toISOString();
-
-  const eligibleAutomations = automations.filter(a => {
-    // Check if last_nightly_decrease was more than NIGHTLY_DECREASE_INTERVAL minutes ago
-    if (!a.last_nightly_decrease) return true;
-    return a.last_nightly_decrease < decreaseIntervalAgo;
-  });
-
-  if (eligibleAutomations.length === 0) {
-    console.log(`[NightlyReset] Waiting for ${NIGHTLY_DECREASE_INTERVAL} minute interval`);
-    return { processed: 0, errors: 0, details: [`Waiting for ${NIGHTLY_DECREASE_INTERVAL} min interval`] };
-  }
-
-  console.log(`[NightlyReset] Found ${eligibleAutomations.length} automations to process`);
-
-  for (const automation of eligibleAutomations) {
-    try {
-      console.log(`[NightlyReset] Processing: ${automation.campaign_name}`);
-
-      let creds = credentialsCache[automation.user_id];
-      if (!creds) {
-        const { data: credsData } = await supabaseAdmin
-          .from('fb_credentials')
-          .select('*')
-          .eq('user_id', automation.user_id)
-          .single();
-
-        if (credsData && credsData.is_valid) {
-          credentialsCache[automation.user_id] = credsData;
-          creds = credsData;
-        }
-      }
-
-      if (!creds) {
-        console.log(`[NightlyReset] ⚠️ No valid credentials for ${automation.campaign_name}`);
-        continue;
-      }
-
-      const fbApi = new FacebookApiService(creds.access_token, creds.app_id, creds.app_secret);
-
-      // Fetch realtime budget from Facebook
-      let realTimeBudget = automation.current_budget;
-      try {
-        const campaignData = await fbApi.getCampaign(automation.fb_campaign_id);
-        if (campaignData?.daily_budget) {
-          realTimeBudget = parseFloat(campaignData.daily_budget);
-          console.log(`[NightlyReset] 📊 Realtime budget from FB: ${realTimeBudget} (DB: ${automation.current_budget})`);
-
-          // Update database if different
-          if (realTimeBudget !== automation.current_budget) {
-            await supabaseAdmin
-              .from('budget_automations')
-              .update({
-                current_budget: realTimeBudget,
-                current_step: getStepIndex(realTimeBudget)
-              })
-              .eq('id', automation.id);
-            console.log(`[NightlyReset] 🔄 Updated DB budget to match FB: ${realTimeBudget}`);
-          }
-        }
-      } catch (fbError) {
-        console.log(`[NightlyReset] ⚠️ Could not fetch realtime budget: ${fbError}`);
-      }
-
-      const startingBudget = automation.starting_budget || BUDGET_STEPS[0];
-      const startingStepIndex = getStepIndex(startingBudget);
-
-      let currentBudget = realTimeBudget;
-      let currentStep = getStepIndex(currentBudget);
-      let totalStepsDecreased = 0;
-
-      // Check if already at starting budget
-      if (currentStep <= startingStepIndex) {
-        console.log(`[NightlyReset] ℹ️ Already at starting step ${startingStepIndex}`);
-        continue;
-      }
-
-      // Decrease budget towards starting budget (max 3 steps per run)
-      for (let stepNum = 1; stepNum <= NIGHTLY_DECREASE_STEPS; stepNum++) {
-        if (currentStep <= startingStepIndex) {
-          console.log(`[NightlyReset] ✅ Reached starting step ${startingStepIndex}`);
-          break;
-        }
-
-        const prevStep = Math.max(currentStep - 1, startingStepIndex);
-        const prevBudget = BUDGET_STEPS[prevStep];
-
-        if (prevBudget >= currentBudget) {
-          console.log(`[NightlyReset] Cannot decrease further`);
-          break;
-        }
-
-        console.log(`[NightlyReset] 📉 Step ${stepNum}: ${currentBudget} → ${prevBudget}`);
-
-        const budgetResult = await fbApi.updateCampaignBudget(automation.fb_campaign_id, prevBudget);
-
-        if (budgetResult.success) {
-          totalStepsDecreased++;
-
-          await supabaseAdmin
-            .from('budget_automations')
-            .update({
-              current_budget: prevBudget,
-              current_step: prevStep,
-              total_decreases: (automation.total_decreases || 0) + 1,
-              last_action_at: getJakartaNow(),
-              last_action_type: 'nightly_decrease',
-              last_nightly_decrease: getJakartaNow()
-            })
-            .eq('id', automation.id);
-
-          await supabaseAdmin
-            .from('budget_automation_logs')
-            .insert({
-              automation_id: automation.id,
-              action_type: 'nightly_decrease',
-              previous_budget: currentBudget,
-              new_budget: prevBudget,
-              reason: `Nightly reset: step ${currentStep} → ${prevStep} (towards starting budget ${startingBudget})`
-            });
-
-          currentBudget = prevBudget;
-          currentStep = prevStep;
-
-          console.log(`[NightlyReset] ✅ Step ${stepNum} success`);
-
-          if (stepNum < NIGHTLY_DECREASE_STEPS && currentStep > startingStepIndex) {
-            console.log(`[NightlyReset] ⏳ Waiting 2 seconds...`);
-            await new Promise(resolve => setTimeout(resolve, NIGHTLY_DECREASE_DELAY));
-          }
-        } else {
-          console.log(`[NightlyReset] ❌ Failed: ${budgetResult.error}`);
-          break;
-        }
-      }
-
-      if (totalStepsDecreased > 0) {
-        results.processed++;
-
-        if (automation.telegram_notifications && automation.telegram_chat_id) {
-          await sendTelegramNotification(automation.telegram_chat_id, 'nightly_reset', {
-            campaignName: automation.campaign_name,
-            accountName: automation.ad_accounts?.name || 'Unknown',
-            previousBudget: realTimeBudget,
-            newBudget: currentBudget,
-            startingBudget,
-            stepsDecreased: totalStepsDecreased
-          });
-        }
-
-        results.details.push(`🌙 ${automation.campaign_name}: ${realTimeBudget} → ${currentBudget} (-${totalStepsDecreased} steps)`);
-      }
-
-    } catch (error) {
-      console.error(`[NightlyReset] ❌ Error:`, error);
-      results.errors++;
-    }
-  }
-
-  const duration = Date.now() - startTime;
-  console.log(`[NightlyReset] ✅ Done. Processed: ${results.processed}, Errors: ${results.errors}, Duration: ${duration}ms`);
-
-  return results;
 }
 
 // Run campaigns sync
@@ -1684,11 +1445,9 @@ async function runCampaignsSync(
             const actions = insights.actions || [];
             const actionValues = insights.action_values || [];
             
-            // Check for purchase actions - Facebook has multiple action types
             let purchaseCount = 0;
             let purchaseValue = 0;
             
-            // Try exact matches first, in order of preference
             const exactMatchTypes = [
               'purchase',
               'omni_purchase',
@@ -1703,7 +1462,6 @@ async function runCampaignsSync(
               }
             }
             
-            // If still no purchase, try partial matches
             if (purchaseCount === 0) {
               for (const action of actions) {
                 if (action.action_type.toLowerCase().includes('purchase') && parseInt(action.value) > 0) {
@@ -1713,7 +1471,6 @@ async function runCampaignsSync(
               }
             }
             
-            // Get purchase value
             for (const actionType of exactMatchTypes) {
               const actionVal = actionValues.find((a: any) => a.action_type === actionType);
               if (actionVal && parseFloat(actionVal.value) > 0) {
@@ -1772,7 +1529,6 @@ export async function GET(request: NextRequest) {
   const queryTotalSchedulerBatches = request.nextUrl.searchParams.get('totalSchedulerBatches');
   const isVercelCron = request.headers.get('x-vercel-cron') === 'true';
   
-  // If it's a cron call with secret, run the appropriate sync
   if (isVercelCron || urlSecret) {
     if (urlSecret && urlSecret !== CRON_SECRET) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
@@ -1794,8 +1550,7 @@ export async function GET(request: NextRequest) {
       const duration = Date.now() - startTime;
       
       await logCronRun('scheduler', 'completed', 'Scheduler execution completed', {
-        ...result,
-        duration: `${duration}ms`
+        ...result, duration: `${duration}ms`
       });
       
       return NextResponse.json({
@@ -1812,8 +1567,7 @@ export async function GET(request: NextRequest) {
       const duration = Date.now() - startTime;
       
       await logCronRun('automation', 'completed', `Processed ${result.processed} automations`, {
-        ...result,
-        duration: `${duration}ms`
+        ...result, duration: `${duration}ms`
       });
       
       return NextResponse.json({
@@ -1825,15 +1579,22 @@ export async function GET(request: NextRequest) {
       }, { status: 200 });
     }
     
+    // ✅ FIX: GET handler nightly_reset juga cek window waktu
     if (syncType === 'nightly_reset') {
-      // Force run nightly reset regardless of time window
-      console.log(`[Cron GET] 🌙 Force running nightly reset`);
+      if (!isNightlyResetWindow()) {
+        return NextResponse.json({
+          success: true,
+          skipped: true,
+          reason: 'Not in nightly reset window (23:00-03:00 WIB)',
+          jakartaHour: getJakartaHour()
+        }, { status: 200 });
+      }
+      console.log(`[Cron GET] 🌙 Running nightly reset (inside window)`);
       const result = await runNightlyReset(DEFAULT_BATCH_SIZE, 28000, batchNumber, totalBatches);
       const duration = Date.now() - startTime;
       
       await logCronRun('nightly_reset', 'completed', `Nightly reset processed ${result.processed} automations`, {
-        ...result,
-        duration: `${duration}ms`
+        ...result, duration: `${duration}ms`
       });
       
       return NextResponse.json({
@@ -1908,7 +1669,6 @@ export async function GET(request: NextRequest) {
       totalEnabledSchedulers: totalSchedulers || 0
     },
     cronjobConfig: {
-      // For multiple cron jobs
       singleCron: `?secret=${CRON_SECRET}&syncType=all`,
       nightlyReset: `?secret=${CRON_SECRET}&syncType=nightly_reset`,
       multipleCrons: [
